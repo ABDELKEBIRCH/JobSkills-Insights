@@ -25,6 +25,8 @@ def main() -> None:
     print(f"[gold] offres Silver lues : {silver.count()}", flush=True)
 
     tables = build_gold(silver)
+    # Chaque table Gold est écrite deux fois : en Hudi (upsert sur gold_key) et en Parquet simple,
+    # que le tableau de bord lit sans avoir besoin de Spark.
     for name, partition in PARTITIONS.items():
         df = tables[name].cache()
         write_hudi(df, GOLD_PATHS[name], table=f"gold_{name}", key="gold_key",

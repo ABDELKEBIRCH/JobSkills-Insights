@@ -25,11 +25,13 @@ def main() -> None:
         bronze = bronze.filter(F.col("ingest_date") >= F.lit(args.since).cast("date"))
 
     valid, rejected_json = parse_bronze(bronze)
+    # cache() : ce DataFrame sert deux fois (offres valides et rejets), on évite de le recalculer.
     clean = clean_offers(valid).cache()
 
     silver = dedupe_latest(to_silver(clean.filter("is_valid"))).select(*SILVER_COLUMNS).cache()
     rejects = rejected_json.unionByName(invalid_rows(clean)).cache()
 
+    # Les count() sont les premières actions : jusqu'ici, Spark a seulement construit le plan (lazy evaluation).
     n_bronze, n_valid, n_silver, n_rejects = bronze.count(), valid.count(), silver.count(), rejects.count()
     print(f"[silver] bronze={n_bronze} parsés={n_valid} offres_uniques={n_silver} rejets={n_rejects}", flush=True)
 

@@ -22,6 +22,9 @@ def main() -> None:
 
     spark = get_spark("adia11-kafka-to-bronze", hudi=False)
 
+    # Lecture du topic comme une table infinie (Structured Streaming).
+    #   startingOffsets=earliest : utilisé seulement au premier démarrage ; ensuite, le checkpoint décide
+    #   maxOffsetsPerTrigger     : limite la taille d'un micro-batch quand il y a du retard à rattraper
     raw = (
         spark.readStream.format("kafka")
         .option("kafka.bootstrap.servers", KAFKA_BOOTSTRAP)
@@ -32,6 +35,8 @@ def main() -> None:
         .load()
     )
 
+    # Le JSON reste brut : une erreur de nettoyage se corrige en recalculant Silver depuis Bronze.
+    # Partition et offset Kafka sont gardés pour retrouver l'origine de chaque ligne.
     bronze = (
         raw.select(
             F.col("value").cast("string").alias("raw_value"),
@@ -45,6 +50,7 @@ def main() -> None:
         .withColumn("ingest_date", F.to_date("ingested_at"))
     )
 
+    # Le checkpoint mémorise les offsets traités : après un arrêt, le job reprend où il s'était arrêté.
     writer = (
         bronze.writeStream.format("parquet")
         .option("path", BRONZE_PATH)

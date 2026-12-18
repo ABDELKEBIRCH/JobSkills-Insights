@@ -115,6 +115,10 @@ def main() -> None:
     args = parser.parse_args()
 
     wait_for_kafka(args.bootstrap)
+    # Fiabilité de l'envoi :
+    #   acks=all            : le broker confirme l'écriture avant que le message soit considéré comme livré
+    #   enable.idempotence  : un renvoi automatique après une erreur réseau ne crée pas de doublon
+    # Débit : linger.ms regroupe les messages pendant 50 ms au plus, lz4 réduit la taille des lots.
     producer = Producer({"bootstrap.servers": args.bootstrap, "acks": "all", "enable.idempotence": True,
                          "linger.ms": 50, "compression.type": "lz4"})
     stats = {"sent": 0, "errors": 0}
@@ -127,8 +131,11 @@ def main() -> None:
 
     def send(offer: dict) -> None:
         payload = json.dumps(offer, ensure_ascii=False)
+        # Une petite part des messages est tronquée exprès, pour vérifier la mise en quarantaine en Silver.
         if rng.random() < args.corrupt_rate:
             payload = corrupt(payload, rng)
+        # Clé = job_id : Kafka place toutes les versions d'une offre dans la même partition.
+        # L'ordre n'étant garanti que dans une partition, c'est ce qui conserve l'ordre des mises à jour.
         producer.produce(args.topic, key=str(offer.get("job_id", "")), value=payload.encode("utf-8"),
                          callback=on_delivery)
         producer.poll(0)

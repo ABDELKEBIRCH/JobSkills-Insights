@@ -39,6 +39,7 @@ SILVER_COLUMNS = [
 # ------------------------------------------------------------------ Bronze -> Silver
 def parse_bronze(bronze: DataFrame) -> tuple[DataFrame, DataFrame]:
     """Parse le JSON brut. Retourne (messages valides, messages rejetés)."""
+    # Schéma explicite : pas d'inférence, et un message illisible donne un job_id nul au lieu d'arrêter le job.
     parsed = bronze.withColumn("j", F.from_json("raw_value", OFFER_SCHEMA))
     is_valid = F.col("j.job_id").isNotNull()
     valid = parsed.filter(is_valid).select("j.*", F.col("kafka_offset").alias("source_offset"), "kafka_timestamp")
@@ -143,6 +144,8 @@ def invalid_rows(clean: DataFrame) -> DataFrame:
 
 def dedupe_latest(df: DataFrame) -> DataFrame:
     """Une seule ligne par job_id : la version la plus récente (updated_at, puis offset Kafka)."""
+    # row_number() et non rank() : en cas d'égalité, rank() donnerait deux fois le rang 1 et laisserait un doublon.
+    # L'offset Kafka départage deux versions qui ont la même date de mise à jour.
     window = Window.partitionBy("job_id").orderBy(F.col("updated_at").desc(), F.col("source_offset").desc())
     return df.withColumn("_rn", F.row_number().over(window)).filter("_rn = 1").drop("_rn")
 
@@ -152,6 +155,7 @@ def build_gold(silver: DataFrame) -> dict[str, DataFrame]:
     """Agrégats Spark SQL de la zone Gold."""
     spark = silver.sparkSession
     silver.createOrReplaceTempView("silver_offres")
+    # explode : une ligne par compétence, pour pouvoir ensuite compter avec GROUP BY.
     spark.sql(
         """
         SELECT job_id, job_category, city, posted_month, salary_avg, skill
@@ -193,6 +197,7 @@ def build_gold(silver: DataFrame) -> dict[str, DataFrame]:
         FROM m JOIN t ON m.posted_month = t.posted_month
         """
     )
+    # lag() lit la part du mois précédent pour la même compétence ; elle est nulle pour le premier mois.
     by_skill = Window.partitionBy("skill").orderBy("posted_month")
     ranking = (
         ranking.withColumn("part_pct_precedent", F.lag("part_pct").over(by_skill))
