@@ -14,5 +14,3 @@ derby.log
 mlruns/
 .ipynb_checkpoints/
 
-# Réglage local de la machine (voir docker-compose.override.example.yml)
-docker-compose.override.yml
