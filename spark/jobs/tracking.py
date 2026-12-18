@@ -8,6 +8,13 @@ Il lit le résultat de l'entraînement (métriques, résumé, modèles) et l'enr
   * artefacts    : cluster_metrics.csv, cluster_summary.csv et les modèles Spark (Word2Vec + KMeans)
   * sous-runs    : un run « enfant » par valeur de k testée, pour les comparer dans l'interface MLflow
 
+Enrichissements du suivi (toujours optionnels et non bloquants) :
+  * tags de contexte : dataset_source, spark_master, git_commit (si fournis par l'environnement)
+  * métriques d'équilibre des clusters : taille de chaque cluster, part du plus gros / du plus petit,
+    rapport petit/gros (cluster_balance)
+  * duree_s : durée de l'entraînement, si le job appelant la fournit
+  * artefact silhouette_par_k.png : courbe silhouette = f(k) (ignoré si matplotlib est absent)
+
 Le suivi est OPTIONNEL et ne bloque jamais le pipeline :
   * si la variable d'environnement MLFLOW_TRACKING_URI est absente, on ne fait rien ;
   * si MLflow n'est pas installé ou si le serveur est injoignable, on affiche un avertissement et
@@ -16,6 +23,9 @@ Le suivi est OPTIONNEL et ne bloque jamais le pipeline :
 Variables d'environnement :
   MLFLOW_TRACKING_URI      adresse du serveur MLflow (ex. http://mlflow:5000, ou file:./mlruns en local)
   MLFLOW_EXPERIMENT_NAME   nom de l'expérience (défaut : adia11-job-clusters)
+  DATASET_SOURCE           (optionnel) origine des données : generator, kaggle...  -> tag dataset_source
+  SPARK_MASTER             (optionnel) maître Spark utilisé                         -> tag spark_master
+  GIT_COMMIT               (optionnel) commit du code entraîné                      -> tag git_commit
 """
 from __future__ import annotations
 
@@ -61,13 +71,81 @@ def _model_params(result: dict) -> dict:
     }
 
 
+def _run_tags() -> dict[str, str]:
+    """Étiquettes de contexte du run, lues dans l'environnement (jamais de valeur inventée).
+
+    Elles servent à filtrer les runs dans l'interface MLflow (ex. tags.dataset_source = 'kaggle').
+    """
+    tags = {
+        "dataset_source": os.getenv("DATASET_SOURCE", "non_precise"),
+        "spark_master": os.getenv("SPARK_MASTER", "local[2]"),
+    }
+    commit = os.getenv("GIT_COMMIT")
+    if commit:
+        tags["git_commit"] = commit[:12]  # 12 caractères suffisent à identifier un commit
+    return tags
+
+
+def _cluster_balance(summary_rows: list[tuple]) -> dict[str, float]:
+    """Mesure l'équilibre des clusters à partir de leurs tailles (nb d'offres par cluster).
+
+    * cluster_<c>_nb_offres : taille de chaque cluster
+    * cluster_max_pct / cluster_min_pct : part (en %) du plus gros et du plus petit cluster
+    * cluster_balance : plus petit / plus gros (1 = clusters égaux, proche de 0 = un cluster domine)
+    """
+    sizes = {row[0]: row[1] for row in summary_rows if row[1] is not None}
+    if not sizes:
+        return {}
+    total = float(sum(sizes.values()))
+    biggest, smallest = float(max(sizes.values())), float(min(sizes.values()))
+    metrics = {f"cluster_{cluster}_nb_offres": float(size) for cluster, size in sizes.items()}
+    if total > 0 and biggest > 0:
+        metrics["cluster_max_pct"] = 100.0 * biggest / total
+        metrics["cluster_min_pct"] = 100.0 * smallest / total
+        metrics["cluster_balance"] = smallest / biggest
+    return metrics
+
+
+def _plot_silhouette(path: Path, metrics_rows: list[tuple]) -> Path | None:
+    """Dessine la courbe silhouette = f(k) et l'enregistre en PNG. Renvoie None si impossible.
+
+    matplotlib n'est pas obligatoire : sans lui (ou en cas d'erreur de dessin), on saute simplement
+    ce graphique, car il ne doit jamais empêcher l'enregistrement du reste du run.
+    """
+    try:
+        import matplotlib
+
+        matplotlib.use("Agg")  # pas d'écran dans un conteneur : on dessine directement dans un fichier
+        import matplotlib.pyplot as plt
+
+        ks = [row[0] for row in metrics_rows]
+        scores = [row[1] for row in metrics_rows]
+        fig, ax = plt.subplots(figsize=(6, 3.5))
+        ax.plot(ks, scores, marker="o")
+        for k, score, retained in metrics_rows:
+            if retained:  # on entoure le k retenu
+                ax.scatter([k], [score], s=160, facecolors="none", edgecolors="red", label=f"k retenu = {k}")
+        ax.set_xlabel("k (nombre de clusters)")
+        ax.set_ylabel("coefficient de silhouette")
+        ax.set_title("Choix de k par silhouette")
+        ax.grid(alpha=0.3)
+        ax.legend()
+        fig.tight_layout()
+        fig.savefig(path, dpi=120)
+        plt.close(fig)
+        return path
+    except Exception:  # noqa: BLE001 - graphique facultatif
+        return None
+
+
 def log_clustering_run(result: dict, model_locations: dict | None = None, log_models: bool = True,
-                       run_name: str | None = None) -> str | None:
+                       run_name: str | None = None, duration_s: float | None = None) -> str | None:
     """Enregistre un entraînement de clustering dans MLflow. Renvoie l'identifiant du run, ou None.
 
     ``result`` est le dictionnaire renvoyé par ``ml_pipeline.run_clustering``.
     ``model_locations`` : emplacements des modèles déjà sauvegardés (ex. MinIO), notés en tags.
     ``log_models``     : si vrai, sauvegarde aussi les modèles en local puis les joint comme artefacts.
+    ``duration_s``     : durée de l'entraînement en secondes (optionnelle), enregistrée en métrique ``duree_s``.
     """
     if not tracking_enabled():
         print("[mlflow] MLFLOW_TRACKING_URI non défini : suivi des expériences désactivé", flush=True)
@@ -93,6 +171,11 @@ def log_clustering_run(result: dict, model_locations: dict | None = None, log_mo
             mlflow.log_metric("silhouette", float(result["silhouette"]))  # qualité du meilleur modèle
             mlflow.log_metric("best_k", float(result["best_k"]))
             mlflow.log_metric("n_offres", float(n_offers))
+            mlflow.set_tags(_run_tags())  # contexte : source des données, maître Spark, commit
+            for name, value in _cluster_balance(summary_rows).items():  # équilibre des clusters
+                mlflow.log_metric(name, value)
+            if duration_s is not None:
+                mlflow.log_metric("duree_s", float(duration_s))
 
             # Un sous-run par k testé : l'interface MLflow permet ensuite de les comparer côte à côte.
             for k, score, retained in metrics_rows:
@@ -109,6 +192,9 @@ def log_clustering_run(result: dict, model_locations: dict | None = None, log_mo
                 mlflow.log_artifact(str(_write_csv(
                     tmp_dir / "cluster_summary.csv",
                     ["cluster", "nb_offres", "categorie_dominante", "top_competences"], summary_rows)))
+                plot = _plot_silhouette(tmp_dir / "silhouette_par_k.png", metrics_rows)
+                if plot is not None:
+                    mlflow.log_artifact(str(plot))  # courbe silhouette = f(k), visible dans l'onglet Artifacts
                 if log_models:
                     # Sauvegarde locale éphémère (file://) puis envoi vers le magasin d'artefacts MLflow.
                     result["prep_model"].write().overwrite().save(f"file://{tmp_dir}/w2v_pipeline")

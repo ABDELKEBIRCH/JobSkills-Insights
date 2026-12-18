@@ -4,6 +4,8 @@ Sorties : tables Hudi gold/job_clusters et gold/cluster_summary, métriques (sil
 modèles sauvegardés dans MinIO (models/), copies Parquet pour le tableau de bord et, si
 MLFLOW_TRACKING_URI est défini, un run MLflow (paramètres, métriques, artefacts).
 """
+import time
+
 from common import (GOLD_PATHS, MODELS_PATH, SILVER_PATH, export_parquet, get_spark, read_hudi, write_hudi)
 from ml_pipeline import run_clustering
 from pyspark.sql import functions as F
@@ -13,7 +15,9 @@ from tracking import log_clustering_run
 def main() -> None:
     spark = get_spark("adia11-ml-clusters")
     silver = read_hudi(spark, SILVER_PATH)
+    started = time.monotonic()  # chronomètre : durée de l'entraînement, envoyée à MLflow (métrique duree_s)
     result = run_clustering(silver)
+    training_seconds = time.monotonic() - started
     print(f"[ml] k retenu = {result['best_k']} (silhouette = {result['silhouette']:.3f})", flush=True)
 
     stamp = F.current_timestamp()
@@ -36,7 +40,8 @@ def main() -> None:
     # Suivi des expériences MLflow (optionnel : sans MLFLOW_TRACKING_URI ou si le serveur est arrêté,
     # on continue sans erreur). Voir tracking.py.
     log_clustering_run(result, model_locations={"w2v_pipeline": f"{MODELS_PATH}/w2v_pipeline",
-                                                "kmeans": f"{MODELS_PATH}/kmeans"})
+                                                "kmeans": f"{MODELS_PATH}/kmeans"},
+                       duration_s=training_seconds)
 
 
 if __name__ == "__main__":

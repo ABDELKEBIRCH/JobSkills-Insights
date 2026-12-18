@@ -1,0 +1,5 @@
+# Les DAG sont montés par volume (./airflow/dags), pas copiés : on n'envoie pas leurs caches Python.
+**/__pycache__/
+*.pyc
+.git
+.env
