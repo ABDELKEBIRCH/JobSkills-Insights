@@ -1,0 +1,217 @@
+name: adia11-bigdata
+
+# ---------------------------------------------------------------------------
+# Plateforme Big Data ADIA-11 : analyse des offres d'emploi et des compétences
+# Lancement : docker compose up -d --build
+# ---------------------------------------------------------------------------
+
+x-common-env: &common-env
+  MINIO_ENDPOINT: http://minio:9000
+  MINIO_ACCESS_KEY: minioadmin
+  MINIO_SECRET_KEY: minioadmin
+  BUCKET: datalake
+  KAFKA_BOOTSTRAP: kafka:9092
+  KAFKA_TOPIC: offres
+
+# Image commune Spark + Airflow (Java 17, PySpark 3.5.1, clients Kafka/MinIO)
+x-spark-base: &spark-base
+  build:
+    context: ./airflow
+    dockerfile: Dockerfile
+  image: adia11/spark-airflow:1.0
+  environment:
+    <<: *common-env
+
+services:
+  # ------------------------------------------------------------ Ingestion
+  kafka:
+    image: apache/kafka:3.7.0
+    container_name: adia11-kafka
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092 > /dev/null 2>&1"]
+      interval: 10s
+      timeout: 10s
+      retries: 15
+      start_period: 20s
+
+  kafka-init:
+    image: apache/kafka:3.7.0
+    container_name: adia11-kafka-init
+    depends_on:
+      kafka:
+        condition: service_healthy
+    entrypoint: ["/bin/bash", "-c"]
+    command:
+      - |
+        /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --create --if-not-exists \
+          --topic offres --partitions 3 --replication-factor 1
+        /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --list
+
+  kafka-ui:
+    image: provectuslabs/kafka-ui:latest
+    container_name: adia11-kafka-ui
+    depends_on:
+      kafka:
+        condition: service_healthy
+    environment:
+      KAFKA_CLUSTERS_0_NAME: adia11
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka:9092
+    ports:
+      - "8082:8080"
+
+  producer:
+    build: ./producer
+    container_name: adia11-producer
+    environment:
+      <<: *common-env
+    depends_on:
+      kafka-init:
+        condition: service_completed_successfully
+    # 4000 offres rejouées d'un coup (backfill), puis flux continu de 3 msg/s
+    command: ["python", "producer.py", "--mode", "generate", "--backfill", "4000", "--rate", "3"]
+    restart: unless-stopped
+
+  # ------------------------------------------------------------ Data Lake
+  # MinIO a supprimé ses images Docker Hub (minio/minio, minio/mc) : on utilise l'image
+  # Chainguard, téléchargeable sans compte. Elle tourne par défaut en utilisateur 65532 ;
+  # « user: root » évite les problèmes de droits sur le volume.
+  # Le bucket « datalake » est créé par le code Python (spark/jobs/common.py : ensure_bucket).
+  minio:
+    image: cgr.dev/chainguard/minio:latest
+    container_name: adia11-minio
+    user: "0:0"
+    command: ["server", "/data", "--console-address", ":9001"]
+    environment:
+      MINIO_ROOT_USER: minioadmin
+      MINIO_ROOT_PASSWORD: minioadmin
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    volumes:
+      - minio-data:/data
+
+  # ------------------------------------------------------------ Traitement
+  # Structured Streaming : Kafka -> zone Bronze (en continu)
+  spark-streaming:
+    <<: *spark-base
+    container_name: adia11-spark-streaming
+    depends_on:
+      kafka-init:
+        condition: service_completed_successfully
+      minio:
+        condition: service_started
+    environment:
+      <<: *common-env
+      SPARK_UI_ENABLED: "true"
+    volumes:
+      - ./spark:/opt/adia11/spark:ro
+      - ivy-cache:/home/airflow/.ivy2
+    ports:
+      - "4040:4040"
+    command: ["bash", "/opt/adia11/spark/submit.sh", "/opt/adia11/spark/jobs/01_stream_kafka_to_bronze.py"]
+    restart: unless-stopped
+
+  # ------------------------------------------------------------ Orchestration
+  # Airflow lance les jobs Spark batch (Silver, Gold, MLlib) chaque semaine
+  airflow:
+    <<: *spark-base
+    container_name: adia11-airflow
+    depends_on:
+      minio:
+        condition: service_started
+      kafka-init:
+        condition: service_completed_successfully
+    environment:
+      <<: *common-env
+      AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+      AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "false"
+      AIRFLOW__CORE__EXECUTOR: SequentialExecutor
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: sqlite:////opt/airflow/airflow.db
+      AIRFLOW__WEBSERVER__SECRET_KEY: adia11-secret-key
+      # Suivi des expériences MLflow pour le job 04_ml_job_clusters.py (optionnel : voir spark/jobs/tracking.py)
+      MLFLOW_TRACKING_URI: http://mlflow:5000
+      DATASET_SOURCE: generator
+    ports:
+      - "8080:8080"
+    volumes:
+      - ./airflow/dags:/opt/airflow/dags
+      - ./spark:/opt/adia11/spark:ro
+      - ivy-cache:/home/airflow/.ivy2
+    command:
+      - bash
+      - -c
+      - |
+        airflow db migrate
+        airflow users create --username admin --password admin --firstname Admin --lastname ADIA --role Admin --email admin@adia11.local || true
+        airflow scheduler &
+        exec airflow webserver --port 8080
+
+  # ------------------------------------------------------------ Suivi des expériences ML
+  # Serveur MLflow : paramètres, métriques et modèles des entraînements Word2Vec + KMeans.
+  # Les artefacts sont stockés dans MinIO (s3://datalake/mlflow) ; les clients (jobs Spark, notebook)
+  # les envoient par HTTP grâce à --serve-artifacts : ils n'ont besoin d'aucun identifiant MinIO.
+  # Les identifiants MinIO viennent de l'environnement (voir .env.example), avec les mêmes valeurs
+  # par défaut que le service minio.
+  mlflow:
+    build: ./mlflow
+    container_name: adia11-mlflow
+    depends_on:
+      minio:
+        condition: service_started
+    environment:
+      MLFLOW_S3_ENDPOINT_URL: http://minio:9000
+      AWS_ACCESS_KEY_ID: ${MINIO_ACCESS_KEY:-minioadmin}
+      AWS_SECRET_ACCESS_KEY: ${MINIO_SECRET_KEY:-minioadmin}
+    command:
+      - mlflow
+      - server
+      - --host
+      - 0.0.0.0
+      - --port
+      - "5000"
+      - --backend-store-uri
+      - sqlite:////mlflow/mlflow.db
+      - --artifacts-destination
+      - s3://datalake/mlflow
+      - --serve-artifacts
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:5000/health')"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    ports:
+      - "${MLFLOW_PORT:-5000}:5000"
+    volumes:
+      - mlflow-data:/mlflow
+    restart: unless-stopped
+
+  # ------------------------------------------------------------ Restitution
+  dashboard:
+    build: ./dashboard
+    container_name: adia11-dashboard
+    environment:
+      <<: *common-env
+    depends_on:
+      minio:
+        condition: service_started
+    ports:
+      - "8501:8501"
+    volumes:
+      - ./dashboard:/app
+
+volumes:
+  minio-data:
+  ivy-cache:
+  mlflow-data:

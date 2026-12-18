@@ -1,0 +1,29 @@
+# Exemple de réglages pour une machine modeste (8 Go de RAM).
+# Docker Compose ne lit PAS ce fichier tel quel. Pour l'utiliser :
+#     Copy-Item docker-compose.override.example.yml docker-compose.override.yml
+#     docker compose up -d --build
+# Compose fusionne alors docker-compose.override.yml avec docker-compose.yml (clé par clé).
+# docker-compose.override.yml est un réglage local : ne le commitez pas.
+#
+# Vérifier le résultat de la fusion :  docker compose config
+services:
+  kafka:
+    mem_limit: 1g
+  kafka-ui:
+    mem_limit: 512m
+  producer:
+    mem_limit: 256m
+  minio:
+    mem_limit: 512m
+  spark-streaming:
+    mem_limit: 2500m
+    environment:
+      SPARK_DRIVER_MEMORY: 1g      # lu par spark/submit.sh (défaut : 2g)
+  airflow:
+    mem_limit: 3g
+    environment:
+      SPARK_DRIVER_MEMORY: 1g
+  mlflow:
+    mem_limit: 512m
+  dashboard:
+    mem_limit: 512m

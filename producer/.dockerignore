@@ -1,0 +1,6 @@
+# Fichiers inutiles dans l'image : ils alourdissent le contexte de build et invalident le cache Docker.
+__pycache__/
+*.pyc
+.git
+.env
+data/
