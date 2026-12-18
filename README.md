@@ -23,7 +23,7 @@ docker compose up -d --build
 
 ### Déroulé de la démonstration
 1. `docker compose up -d --build` puis `docker compose ps` : tous les services démarrent (le premier lancement télécharge les jars Hudi/S3A/Kafka, ~5 min).
-2. **Kafka UI** → topic `offres` : les messages arrivent (backfill de 4 000 offres puis 3 msg/s).
+2. **Kafka UI** → topic `offres` : les messages arrivent (rejeu du CSV Kaggle à 100 msg/s).
 3. **Console MinIO** → bucket `datalake` (créé automatiquement par le premier job Spark) → `bronze/offres/` : fichiers Parquet contenant le JSON brut.
 4. **Airflow** → DAG `adia11_weekly_trends` → *Trigger DAG* : suivre les 7 tâches (Silver → qualité → Gold → MLlib → démo Hudi).
 5. **MinIO** → `silver/offres/` et `gold/` : tables Hudi (dossier `.hoodie`, partitions `posted_month=…`).
@@ -75,13 +75,14 @@ MinIO a supprimé ses images Docker Hub (`minio/minio`, `minio/mc`). Le projet u
 
 ## Données
 
-Par défaut, le producteur **génère** des offres réalistes (13 métiers, 70 compétences, tendances sur 18 mois, mises à jour, doublons, bruit) : aucun compte requis.
+Par défaut, le producteur **rejoue un jeu de données Kaggle** (« Data Science Job Postings & Skills », offres LinkedIn) à 100 messages/s. Les CSV ne sont pas dans le dépôt. Avant le premier lancement :
+1. Télécharger `job_postings.csv` et `job_summary.csv` dans le dossier `data/`.
+2. Lancer `python scripts/prepare_kaggle_dataset.py` : il crée `data/jobs_merged.csv`, lu par le producteur.
 
-Pour rejouer un vrai jeu de données (LinkedIn Job Postings ou Data Science Job Postings, Kaggle) :
-1. Télécharger le CSV dans `producer/data/job_postings.csv`.
-2. Dans `docker-compose.yml`, remplacer la commande du service `producer` par
-   `["python", "producer.py", "--mode", "csv", "--csv-path", "/app/data/job_postings.csv", "--rate", "50"]`
-   et ajouter le volume `./producer/data:/app/data`.
+Sans ces fichiers, on peut utiliser des offres **simulées** (tendances sur 18 mois, mises à jour, doublons, bruit). Dans `docker-compose.yml`, remplacer la commande du service `producer` par
+`["python", "producer.py", "--mode", "generate", "--backfill", "4000", "--rate", "3"]`.
+
+Tests de la logique Spark, sans Docker : `pip install -r requirements-dev.txt`, puis `pytest -q tests/`.
 
 ## Choix techniques en bref
 

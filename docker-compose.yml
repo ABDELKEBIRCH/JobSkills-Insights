@@ -79,9 +79,12 @@ services:
     depends_on:
       kafka-init:
         condition: service_completed_successfully
-    # 4000 offres rejouées d'un coup (backfill), puis flux continu de 3 msg/s
-    command: ["python", "producer.py", "--mode", "generate", "--backfill", "4000", "--rate", "3"]
-    restart: unless-stopped
+    # Rejeu du CSV Kaggle (fusionné par scripts/prepare_kaggle_dataset.py) à 100 messages/seconde.
+    # Sans le CSV, utiliser les données simulées : "--mode", "generate", "--backfill", "4000", "--rate", "3"
+    command: ["python", "producer.py", "--mode", "csv", "--csv-path", "/app/data/jobs_merged.csv", "--rate", "100"]
+    volumes:
+      - ./data:/app/data:ro
+    restart: on-failure
 
   # ------------------------------------------------------------ Data Lake
   # MinIO a supprimé ses images Docker Hub (minio/minio, minio/mc) : on utilise l'image
@@ -142,7 +145,7 @@ services:
       AIRFLOW__WEBSERVER__SECRET_KEY: adia11-secret-key
       # Suivi des expériences MLflow pour le job 04_ml_job_clusters.py (optionnel : voir spark/jobs/tracking.py)
       MLFLOW_TRACKING_URI: http://mlflow:5000
-      DATASET_SOURCE: generator
+      DATASET_SOURCE: kaggle
     ports:
       - "8080:8080"
     volumes:

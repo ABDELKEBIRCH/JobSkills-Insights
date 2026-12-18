@@ -1,0 +1,16 @@
+# Dépendances pour lancer les tests et le notebook SANS Docker (poste local ou GitHub Actions).
+# La plateforme elle-même (docker compose up) n'en a pas besoin : chaque image installe ses paquets.
+#
+#   pip install -r requirements-dev.txt
+#   pytest -q tests/
+#
+# Java 11 ou 17 (ou plus récent) doit être installé : Spark en a besoin.
+pyspark==3.5.1          # même version que l'image Docker (airflow/Dockerfile)
+pytest>=8,<10
+mlflow-skinny==2.16.2   # client MLflow (même version que le serveur du Compose) : suivi des expériences
+# --- notebook Jupyter (notebooks/adia11_pipeline_demo.ipynb) ---
+jupyterlab>=4
+nbformat>=5
+nbconvert>=7
+matplotlib>=3.8
+pandas>=2
