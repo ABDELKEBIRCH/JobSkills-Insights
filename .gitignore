@@ -14,3 +14,7 @@ derby.log
 mlruns/
 .ipynb_checkpoints/
 
+
+data/
+*.zip
+docker-compose.override.yml
